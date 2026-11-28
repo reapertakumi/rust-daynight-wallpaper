@@ -1,0 +1,140 @@
+name: Build Windows EXE
+
+# Every push (any branch) and every pull request builds lumacycle.exe and the
+# installer and attaches them to the run as downloadable artifacts.
+# Pushes to main also refresh the "latest" pre-release, and v* tags publish a
+# versioned release.
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Work out version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          if ("${{ github.ref_type }}" -eq "tag") { $label = $v } else { $label = "$v-build.${{ github.run_number }}+$sha" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "label=$label" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+
+      - name: Lint
+        run: cargo clippy --release --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $exe = "target\release\lumacycle.exe"
+          $out = Join-Path $env:RUNNER_TEMP "lc-smoke"
+          $env:LUMACYCLE_HOME = Join-Path $env:RUNNER_TEMP "lc-home"
+          # Make a test image with the engine-independent .NET drawing API.
+          Add-Type -AssemblyName System.Drawing
+          $bmp = New-Object System.Drawing.Bitmap 640, 360
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.Clear([System.Drawing.Color]::FromArgb(120, 170, 230))
+          $g.FillRectangle((New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(70, 110, 60))), 0, 200, 640, 160)
+          $g.Dispose()
+          $img = Join-Path $env:RUNNER_TEMP "smoke.png"
+          $bmp.Save($img, [System.Drawing.Imaging.ImageFormat]::Png)
+          $p = Start-Process -FilePath $exe -ArgumentList @("--generate", $img, "--out", $out, "--frames", "2") -Wait -PassThru -NoNewWindow
+          if ($p.ExitCode -ne 0) { throw "generate failed with exit code $($p.ExitCode)" }
+          $n = (Get-ChildItem $out -Filter "*.png" | Where-Object { $_.Name -ne "Original.png" }).Count
+          if ($n -ne 16) { throw "expected 16 frames, got $n" }
+          Write-Host "Generated $n frames OK"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup --no-progress -y }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup not found" }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & $env:ISCC "/DAppVersion=${{ steps.ver.outputs.version }}" "/DSourceExe=..\target\release\lumacycle.exe" "/DOutputDir=..\dist" installer\lumacycle.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Package portable build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\lumacycle.exe dist\lumacycle.exe
+          Compress-Archive -Path target\release\lumacycle.exe, README.md, LICENSE -DestinationPath "dist\LumaCycle-${{ steps.ver.outputs.version }}-portable-x64.zip" -Force
+          Get-ChildItem dist | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          } | Set-Content dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumacycle-exe-${{ steps.ver.outputs.sha }}
+          path: dist/lumacycle.exe
+          if-no-files-found: error
+
+      - name: Upload installer and portable zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumaCycle-${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.sha }}
+          path: |
+            dist/LumaCycle-Setup-*.exe
+            dist/LumaCycle-*-portable-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Update "latest" pre-release (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --cleanup-tag --yes 2>$null
+          $notes = "Automatic build of ``main`` at ${{ github.sha }} (build ${{ steps.ver.outputs.label }}).`n`n- **LumaCycle-Setup-*.exe** - installer`n- **lumacycle.exe** - standalone executable, no install needed`n- **portable zip** - exe + README"
+          gh release create latest --target "${{ github.sha }}" --prerelease --title "Latest build (${{ steps.ver.outputs.sha }})" --notes $notes (Get-ChildItem dist -File).FullName
+
+      - name: Publish versioned release (tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" --title "LumaCycle ${{ github.ref_name }}" --generate-notes (Get-ChildItem dist -File).FullName
