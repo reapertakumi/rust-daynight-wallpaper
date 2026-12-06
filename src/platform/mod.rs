@@ -61,3 +61,24 @@ pub fn open_folder(path: &std::path::Path) {
     let prog = "xdg-open";
     let _ = std::process::Command::new(prog).arg(path).spawn();
 }
+
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) {
+    #[cfg(windows)]
+    let prog = "explorer";
+    #[cfg(not(windows))]
+    let prog = "xdg-open";
+    let _ = std::process::Command::new(prog).arg(url).spawn();
+}
+
+/// A command that never flashes a console window on Windows.
+pub fn quiet_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}

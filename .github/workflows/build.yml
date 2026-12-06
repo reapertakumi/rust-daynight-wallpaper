@@ -96,7 +96,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\lumacycle.exe dist\lumacycle.exe
-          Compress-Archive -Path target\release\lumacycle.exe, README.md, LICENSE -DestinationPath "dist\LumaCycle-${{ steps.ver.outputs.version }}-portable-x64.zip" -Force
+          Compress-Archive -Path target\release\lumacycle.exe, README.md, LICENSE, assets\models\LICENSE-Real-ESRGAN.txt -DestinationPath "dist\LumaCycle-${{ steps.ver.outputs.version }}-portable-x64.zip" -Force
           Get-ChildItem dist | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
             "$h  $($_.Name)"

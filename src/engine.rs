@@ -1006,6 +1006,7 @@ fn star_at(x: u32, y: u32, cell: f32) -> f32 {
 
 /// Re-light `src` with `grade`, analysing the scene first. When rendering many
 /// frames of the same image, call [`Scene::analyse`] once and use [`render_scene`].
+#[cfg(test)]
 pub fn render(src: &RgbImage, grade: &Grade) -> RgbImage {
     render_scene(src, &Scene::analyse(src), grade)
 }

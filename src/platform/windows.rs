@@ -583,3 +583,44 @@ pub fn run_background() {
         DAEMON.with(|d| d.borrow_mut().take());
     }
 }
+
+/// Largest display (by area) in physical pixels.
+pub fn largest_display() -> Option<(u32, u32)> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{RECT, TRUE};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    unsafe extern "system" fn cb(m: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let best = &mut *(data.0 as *mut (u32, u32));
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if GetMonitorInfoW(m, &mut mi).as_bool() {
+            let r = mi.rcMonitor;
+            let (w, h) = ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32);
+            if w as u64 * h as u64 > best.0 as u64 * best.1 as u64 {
+                *best = (w, h);
+            }
+        }
+        TRUE
+    }
+    let mut best = (0u32, 0u32);
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut best as *mut _ as isize));
+    }
+    (best.0 > 0).then_some(best)
+}
+
+/// Windows battery saver currently on.
+pub fn battery_saver_on() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut st = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut st).is_ok() && st.SystemStatusFlag == 1 }
+}
+
+/// After an update the exe has a new icon, but Explorer keeps showing the
+/// cached old one on shortcuts. Tell the shell to drop its icon cache.
+pub fn refresh_icon_cache() {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("ie4uinit.exe").arg("-show").creation_flags(CREATE_NO_WINDOW).spawn();
+}

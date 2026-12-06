@@ -37,19 +37,30 @@ impl Textures {
     pub fn new(ctx: &egui::Context) -> Textures {
         let (req_tx, req_rx) = channel::<Key>();
         let (res_tx, res_rx) = channel::<Loaded>();
-        let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("texture-loader".into())
-            .spawn(move || {
-                while let Ok(key) = req_rx.recv() {
+        // A few decoder threads so scrolling a library of thumbnails never
+        // queues behind one slow decode.
+        let req_rx = std::sync::Arc::new(std::sync::Mutex::new(req_rx));
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(2, 4);
+        for i in 0..workers {
+            let (rx, tx, ctx) = (req_rx.clone(), res_tx.clone(), ctx.clone());
+            std::thread::Builder::new()
+                .name(format!("texture-loader-{i}"))
+                .spawn(move || loop {
+                    let key = match rx.lock() {
+                        Ok(r) => match r.recv() {
+                            Ok(k) => k,
+                            Err(_) => break,
+                        },
+                        Err(_) => break,
+                    };
                     let image = decode(&key.0, key.1);
-                    if res_tx.send(Loaded { key, image }).is_err() {
+                    if tx.send(Loaded { key, image }).is_err() {
                         break;
                     }
                     ctx.request_repaint();
-                }
-            })
-            .ok();
+                })
+                .ok();
+        }
         Textures {
             ready: HashMap::new(),
             pending: HashSet::new(),
@@ -110,7 +121,7 @@ impl Textures {
 fn decode(path: &Path, max_w: u32) -> Option<egui::ColorImage> {
     let img = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     let img = if img.width() > max_w {
-        img.resize(max_w, u32::MAX, image::imageops::FilterType::Triangle)
+        img.thumbnail(max_w, u32::MAX)
     } else {
         img
     };

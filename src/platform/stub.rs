@@ -58,3 +58,19 @@ pub fn run_background() {
         engine.tick(false);
     }
 }
+
+/// Largest display size in physical pixels. `LUMACYCLE_DISPLAY=WxH` overrides
+/// (for testing); otherwise assume a 1920x1080 screen off Windows.
+pub fn largest_display() -> Option<(u32, u32)> {
+    std::env::var("LUMACYCLE_DISPLAY")
+        .ok()
+        .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
+        .or(Some((1920, 1080)))
+}
+
+pub fn battery_saver_on() -> bool {
+    false
+}
+
+/// Ask the shell to reload icons (no-op off Windows).
+pub fn refresh_icon_cache() {}

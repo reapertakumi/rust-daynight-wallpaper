@@ -11,6 +11,7 @@ use crate::library::{self, GenerationSettings, Progress, WallpaperSet};
 use crate::platform::{self, MonitorInfo};
 use eframe::egui;
 use image::RgbImage;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -40,6 +41,30 @@ impl Page {
     }
 }
 
+/// In-app updater state.
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(crate::updater::Release),
+    Installing(crate::updater::Release),
+    Failed(String),
+}
+
+pub struct UpdateUi {
+    pub state: UpdateState,
+    check_rx: Option<Receiver<Result<Option<crate::updater::Release>, String>>>,
+    install_rx: Option<Receiver<Result<(), String>>>,
+    pub progress: Arc<std::sync::atomic::AtomicU32>,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Time-lapse export running in the background.
+pub struct Export {
+    pub progress: Arc<Progress>,
+    rx: Receiver<Result<PathBuf, String>>,
+}
+
 pub struct Job {
     pub title: String,
     pub progress: Arc<Progress>,
@@ -58,10 +83,16 @@ pub struct TunePreview {
     pub rendering: Option<Receiver<(f32, GenerationSettings, String, RgbImage)>>,
     pub texture: Option<egui::TextureHandle>,
     pub original_tex: Option<egui::TextureHandle>,
+    /// Scene analysis of `source`, computed once (not on every slider move).
+    pub scene: Option<Arc<crate::engine::Scene>>,
 }
 
 pub struct App {
     logo: Option<egui::TextureHandle>,
+    /// Cached once a second: (running, checked at).
+    engine_state: std::cell::Cell<(bool, Option<Instant>)>,
+    /// Cached missing-frame counts per set: (count, checked at).
+    missing_cache: HashMap<String, (usize, Instant)>,
     pub cfg: Config,
     saved_cfg: Config,
     cfg_mtime: Option<SystemTime>,
@@ -72,6 +103,8 @@ pub struct App {
     pub sets: Vec<WallpaperSet>,
     pub tex: widgets::Textures,
     pub job: Option<Job>,
+    pub update: UpdateUi,
+    pub export: Option<Export>,
     pub preview_minute: Option<f32>,
     pub playing: bool,
     pub library_selected: Option<String>,
@@ -130,6 +163,8 @@ impl App {
         });
         let mut app = App {
             logo,
+            engine_state: std::cell::Cell::new((false, None)),
+            missing_cache: HashMap::new(),
             draft: cfg.generation,
             saved_cfg: cfg.clone(),
             cfg,
@@ -145,6 +180,14 @@ impl App {
             sets,
             tex: widgets::Textures::new(ctx),
             job: None,
+            update: UpdateUi {
+                state: UpdateState::Idle,
+                check_rx: None,
+                install_rx: None,
+                progress: Arc::new(Default::default()),
+                cancel: Arc::new(Default::default()),
+            },
+            export: None,
             preview_minute: None,
             playing: false,
             tune: TunePreview { pos: 4.0, ..Default::default() },
@@ -167,10 +210,26 @@ impl App {
         if app.sets.is_empty() {
             app.page = Page::Library;
         }
+        // Automatic update check, at most once a day.
+        let due = chrono::DateTime::parse_from_rfc3339(&app.cfg.last_update_check)
+            .map(|t| chrono::Local::now().signed_duration_since(t) > chrono::Duration::hours(20))
+            .unwrap_or(true);
+        if app.cfg.check_updates && due && std::env::var_os("LUMACYCLE_NO_UPDATE_CHECK").is_none() {
+            app.check_for_updates(ctx);
+        }
         app
     }
 
+    /// The wallpaper on the desktop today (follows daily rotation).
     pub fn active_set(&self) -> Option<&WallpaperSet> {
+        if self.cfg.rotate_daily && self.sets.len() > 1 {
+            use chrono::Datelike;
+            let mut ids: Vec<&str> = self.sets.iter().map(|s| s.id.as_str()).collect();
+            ids.sort();
+            let day = chrono::Local::now().date_naive().num_days_from_ce().max(0) as usize;
+            let id = ids[day % ids.len()];
+            return self.sets.iter().find(|s| s.id == id);
+        }
         let id = self.cfg.active_set.as_ref()?;
         self.sets.iter().find(|s| &s.id == id)
     }
@@ -202,6 +261,137 @@ impl App {
                 self.cfg_mtime = m;
             }
         }
+    }
+
+    /// Look for a new version on GitHub (in the background).
+    pub fn check_for_updates(&mut self, ctx: &egui::Context) {
+        if self.update.check_rx.is_some() || matches!(self.update.state, UpdateState::Installing(_)) {
+            return;
+        }
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::updater::check());
+            c.request_repaint();
+        });
+        self.update.check_rx = Some(rx);
+        self.update.state = UpdateState::Checking;
+        self.cfg.last_update_check = chrono::Local::now().to_rfc3339();
+    }
+
+    /// Download, verify and install `rel`; LumaCycle restarts afterwards.
+    pub fn install_update(&mut self, ctx: &egui::Context, rel: crate::updater::Release) {
+        let (tx, rx) = channel();
+        let c = ctx.clone();
+        let (p, k) = (self.update.progress.clone(), self.update.cancel.clone());
+        p.store(0, std::sync::atomic::Ordering::Relaxed);
+        k.store(false, std::sync::atomic::Ordering::Relaxed);
+        let r = rel.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::updater::install(&r, &p, &k));
+            c.request_repaint();
+        });
+        self.update.install_rx = Some(rx);
+        self.update.state = UpdateState::Installing(rel);
+    }
+
+    fn poll_updates(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.update.check_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.update.check_rx = None;
+                self.update.state = match r {
+                    Ok(Some(rel)) => UpdateState::Available(rel),
+                    Ok(None) => UpdateState::UpToDate,
+                    Err(e) => UpdateState::Failed(e),
+                };
+            }
+        }
+        if let Some(rx) = &self.update.install_rx {
+            if let Ok(r) = rx.try_recv() {
+                self.update.install_rx = None;
+                match r {
+                    Ok(()) => {
+                        // The installer / new exe takes over and relaunches us.
+                        if self.cfg != self.saved_cfg {
+                            self.save_now();
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        let rel = match std::mem::replace(&mut self.update.state, UpdateState::Idle) {
+                            UpdateState::Installing(r) => Some(r),
+                            _ => None,
+                        };
+                        self.notify(format!("Update failed: {e}"), true);
+                        self.update.state = rel.map(UpdateState::Available).unwrap_or(UpdateState::Failed(e));
+                    }
+                }
+            }
+        }
+        if let Some(ex) = &self.export {
+            if let Ok(r) = ex.rx.try_recv() {
+                self.export = None;
+                match r {
+                    Ok(p) => {
+                        self.notify(format!("Time-lapse saved: {}", p.display()), false);
+                        if let Some(d) = p.parent() {
+                            platform::open_folder(d);
+                        }
+                    }
+                    Err(e) if e == "Cancelled" => {}
+                    Err(e) => self.notify(format!("Export failed: {e}"), true),
+                }
+            }
+        }
+    }
+
+    /// Export a set's day as an animated GIF chosen with a save dialog.
+    pub fn start_export(&mut self, ctx: &egui::Context, set: &WallpaperSet) {
+        if self.export.is_some() {
+            return;
+        }
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title("Save time-lapse")
+            .add_filter("Animated GIF", &["gif"])
+            .set_file_name(format!("{} - day.gif", set.name))
+            .save_file()
+        else {
+            return;
+        };
+        let dest = if dest.extension().is_none() { dest.with_extension("gif") } else { dest };
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = channel();
+        let (p, s, c) = (progress.clone(), set.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = library::export_timelapse(&s, &dest, 720, &p).map(|_| dest);
+            let _ = tx.send(r);
+            c.request_repaint();
+        });
+        self.export = Some(Export { progress, rx });
+    }
+
+    /// Whether the background engine runs (checked at most once a second).
+    pub fn engine_running(&self) -> bool {
+        let (v, t) = self.engine_state.get();
+        if t.map(|t| t.elapsed() < Duration::from_secs(1)).unwrap_or(false) {
+            return v;
+        }
+        let v = platform::background_running();
+        self.engine_state.set((v, Some(Instant::now())));
+        v
+    }
+
+    /// Missing frame files of a set (disk checked at most every 3 seconds).
+    pub fn missing_frames(&mut self, set: &WallpaperSet) -> usize {
+        if let Some((n, t)) = self.missing_cache.get(&set.id) {
+            if t.elapsed() < Duration::from_secs(3) {
+                return *n;
+            }
+        }
+        let n = set.missing_frames().len();
+        self.missing_cache.insert(set.id.clone(), (n, Instant::now()));
+        n
     }
 
     pub fn save_now(&mut self) {
@@ -384,7 +574,14 @@ impl App {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(8.0);
             ui.label(egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11.0).color(theme::MUTED));
-            let running = platform::background_running();
+            if let UpdateState::Available(rel) = &self.update.state {
+                let label = format!("Update to v{}", rel.version);
+                if ui.add(theme::primary(&label)).on_hover_text("A new version of LumaCycle is available").clicked() {
+                    self.page = Page::Settings;
+                }
+                ui.add_space(4.0);
+            }
+            let running = self.engine_running();
             let (dot, text) = if !self.cfg.enabled {
                 (theme::MUTED, "Automatic changes off")
             } else if self.cfg.paused {
@@ -409,6 +606,7 @@ impl eframe::App for App {
         self.tex.poll(&ctx);
         self.poll_job();
         self.poll_location();
+        self.poll_updates(&ctx);
         self.handle_drops(&ctx);
 
         egui::Panel::left("nav")
@@ -451,7 +649,13 @@ impl eframe::App for App {
         }
 
         // Keep the clock ticking and animations smooth, without busy-looping.
-        if self.playing || self.job.is_some() || self.location_job.is_some() || self.tune.rendering.is_some() {
+        if self.playing
+            || self.job.is_some()
+            || self.location_job.is_some()
+            || self.tune.rendering.is_some()
+            || self.export.is_some()
+            || matches!(self.update.state, UpdateState::Installing(_))
+        {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));

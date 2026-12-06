@@ -46,6 +46,17 @@ pub struct Config {
     /// Wallpapers that were set before LumaCycle took over (monitor path -> file).
     /// Key "*" is used when per-monitor paths are unavailable.
     pub original_wallpapers: BTreeMap<String, String>,
+
+    /// Show a different wallpaper from the library each day.
+    pub rotate_daily: bool,
+    /// Don't change the wallpaper while Windows battery saver is on.
+    pub pause_on_battery_saver: bool,
+    /// Look for a new LumaCycle version on GitHub once a day.
+    pub check_updates: bool,
+    /// Version that last ran (used to refresh the icon cache after updates).
+    pub last_version: String,
+    /// Last automatic update check (RFC 3339).
+    pub last_update_check: String,
 }
 
 impl Default for Config {
@@ -66,6 +77,11 @@ impl Default for Config {
             start_with_windows: true,
             keep_in_tray: true,
             original_wallpapers: BTreeMap::new(),
+            rotate_daily: false,
+            pause_on_battery_saver: true,
+            check_updates: true,
+            last_version: String::new(),
+            last_update_check: String::new(),
         }
     }
 }
@@ -95,9 +111,23 @@ impl Config {
     pub fn set_for_monitor(&self, monitor: Option<&str>) -> Option<String> {
         match (self.monitor_mode, monitor) {
             (MonitorMode::Individual, Some(m)) => {
-                self.monitor_sets.get(m).cloned().or_else(|| self.active_set.clone())
+                self.monitor_sets.get(m).cloned().or_else(|| self.current_set())
             }
-            _ => self.active_set.clone(),
+            _ => self.current_set(),
         }
+    }
+
+    /// The wallpaper shown today: the active one, or with daily rotation a
+    /// different set from the library each day (in import order).
+    pub fn current_set(&self) -> Option<String> {
+        if self.rotate_daily {
+            let ids = crate::library::set_ids();
+            if ids.len() > 1 {
+                use chrono::Datelike;
+                let day = chrono::Local::now().date_naive().num_days_from_ce().max(0) as usize;
+                return Some(ids[day % ids.len()].clone());
+            }
+        }
+        self.active_set.clone()
     }
 }

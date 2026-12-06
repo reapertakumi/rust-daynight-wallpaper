@@ -129,8 +129,11 @@ pub fn dashboard(app: &mut App, ui: &mut egui::Ui) {
     let h = (w * set.height as f32 / set.width.max(1) as f32).clamp(240.0, 470.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
     let fast = app.playing;
-    let thumb = set.thumb_path(idx).and_then(|p| app.tex.get(&p, 640));
-    let full = if fast { None } else { set.frame_path(idx).and_then(|p| app.tex.get(&p, 1600)) };
+    // Frames come with 1280 px previews; only sets made by older versions
+    // (640 px previews) fall back to decoding the full-size frame.
+    let thumb = set.thumb_path(idx).and_then(|p| app.tex.get(&p, 1280));
+    let small_thumb = thumb.as_ref().map(|t| t.size()[0] < 1000).unwrap_or(false);
+    let full = if fast || !small_thumb { None } else { set.frame_path(idx).and_then(|p| app.tex.get(&p, 1600)) };
     match full.or(thumb) {
         Some(t) => paint_cover(ui, rect, &t, 14),
         None => paint_placeholder(ui, rect, 14, "Loading preview..."),
@@ -299,7 +302,7 @@ fn filmstrip(
                 let th = (tw * set.height as f32 / set.width.max(1) as f32).clamp(60.0, 110.0);
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(tw, th + 22.0), egui::Sense::click());
                 let img = egui::Rect::from_min_size(r.min, Vec2::new(tw, th));
-                match set.thumb_path(i).and_then(|p| app.tex.get(&p, 640)) {
+                match set.thumb_path(i).and_then(|p| app.tex.get(&p, 320)) {
                     Some(t) => paint_cover(ui, img, &t, 8),
                     None => paint_placeholder(ui, img, 8, ""),
                 }
@@ -424,7 +427,35 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
                     sel.settings.quality.label()
                 ),
             );
-            let missing = sel.missing_frames().len();
+            if let Some((ew, eh)) = sel.enhanced {
+                ui.label(
+                    RichText::new(format!("AI-enhanced from {} x {} to {ew} x {eh} for your screen.", sel.width, sel.height))
+                        .size(12.5)
+                        .color(theme::OK),
+                );
+            }
+            ui.horizontal_wrapped(|ui| {
+                match &app.export {
+                    Some(ex) => {
+                        ui.add(egui::Spinner::new());
+                        ui.label(format!("Exporting time-lapse... {:.0}%", ex.progress.fraction() * 100.0));
+                        if ui.button("Cancel").clicked() {
+                            ex.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    None => {
+                        if ui
+                            .button("Export time-lapse (GIF)")
+                            .on_hover_text("Save the whole day as a short looping animation to share")
+                            .clicked()
+                        {
+                            let ctx = ui.ctx().clone();
+                            app.start_export(&ctx, &sel);
+                        }
+                    }
+                }
+            });
+            let missing = app.missing_frames(&sel);
             if missing > 0 {
                 ui.colored_label(theme::WARN, format!("{missing} frame files are missing - they will be regenerated automatically, or click Regenerate."));
             }
@@ -438,7 +469,7 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn set_card(app: &mut App, ui: &mut egui::Ui, set: &WallpaperSet, w: f32) {
-    let active = app.cfg.active_set.as_deref() == Some(set.id.as_str());
+    let active = app.active_set().map(|s| s.id == set.id).unwrap_or(false);
     let selected = app.library_selected.as_deref() == Some(set.id.as_str());
     let inner = w - 22.0; // margins + stroke
     egui::Frame::NONE
@@ -452,8 +483,8 @@ fn set_card(app: &mut App, ui: &mut egui::Ui, set: &WallpaperSet, w: f32) {
                 let th = (inner * 9.0 / 16.0).round();
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(inner, th), egui::Sense::click());
                 // Split preview: day on the left, night on the right.
-                let day = set.thumb_path(set.frame_for_pos(1.0)).and_then(|p| app.tex.get(&p, 640));
-                let night = set.thumb_path(set.frame_for_pos(7.0)).and_then(|p| app.tex.get(&p, 640));
+                let day = set.thumb_path(set.frame_for_pos(1.0)).and_then(|p| app.tex.get(&p, 480));
+                let night = set.thumb_path(set.frame_for_pos(7.0)).and_then(|p| app.tex.get(&p, 480));
                 match (day, night) {
                     (Some(d), Some(n)) => {
                         let left = egui::Rect::from_min_max(r.min, egui::pos2(r.center().x, r.bottom()));
@@ -486,13 +517,16 @@ fn set_card(app: &mut App, ui: &mut egui::Ui, set: &WallpaperSet, w: f32) {
                     );
                     if active {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            theme::badge(ui, "ACTIVE", theme::OK);
+                            theme::badge(ui, if app.cfg.rotate_daily { "TODAY" } else { "ACTIVE" }, theme::OK);
                         });
                     }
                 });
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{} x {}  ·  {} frames", set.width, set.height, set.frames.len()))
+                        RichText::new(match set.enhanced {
+                            Some((w, h)) => format!("{w} x {h} (AI)  ·  {} frames", set.frames.len()),
+                            None => format!("{} x {}  ·  {} frames", set.width, set.height, set.frames.len()),
+                        })
                             .size(12.0)
                             .color(MUTED),
                     )
@@ -536,7 +570,12 @@ fn update_tune(app: &mut App, ctx: &egui::Context) {
             let (tx, rx) = channel();
             let c = ctx.clone();
             std::thread::spawn(move || {
-                let img = library::load_rgb(&set.original_path()).ok().map(|i| (set.id.clone(), library::downscale(&i, 960)));
+                // Preview from the (AI-enhanced, if any) source at 800 px.
+                let path = if set.enhanced.is_some() { set.dir().join("enhanced.jpg") } else { set.original_path() };
+                let img = library::load_rgb(&path)
+                    .or_else(|_| library::load_rgb(&set.original_path()))
+                    .ok()
+                    .map(|i| (set.id.clone(), library::downscale(&i, 800)));
                 let _ = tx.send(img);
                 c.request_repaint();
             });
@@ -552,6 +591,7 @@ fn update_tune(app: &mut App, ctx: &egui::Context) {
                     egui::ColorImage::from_rgb([img.width() as usize, img.height() as usize], img.as_raw()),
                     egui::TextureOptions::LINEAR,
                 ));
+                app.tune.scene = Some(Arc::new(crate::engine::Scene::analyse(&img)));
                 app.tune.source = Some(Arc::new(img));
                 app.tune.source_set = Some(sid);
                 app.tune.rendered_for = None;
@@ -572,12 +612,12 @@ fn update_tune(app: &mut App, ctx: &egui::Context) {
     }
     let want = (app.tune.pos, app.draft, app.tune.source_set.clone().unwrap_or_default());
     if app.tune.rendering.is_none() && app.tune.rendered_for.as_ref() != Some(&want) {
-        if let Some(src) = app.tune.source.clone() {
+        if let (Some(src), Some(scene)) = (app.tune.source.clone(), app.tune.scene.clone()) {
             let (tx, rx) = channel();
             let c = ctx.clone();
             let (pos, s, sid) = want;
             std::thread::spawn(move || {
-                let img = library::preview(&src, pos, &s.intensity);
+                let img = crate::engine::render_scene(&src, &scene, &crate::engine::grade_at(pos, &s.intensity));
                 let _ = tx.send((pos, s, sid, img));
                 c.request_repaint();
             });
@@ -607,6 +647,12 @@ pub fn lighting(app: &mut App, ui: &mut egui::Ui) {
                     app.draft.total_frames(),
                     1440 / app.draft.total_frames()
                 ),
+            );
+            ui.add_space(6.0);
+            ui.checkbox(&mut app.draft.enhance, "AI-enhance photos smaller than my screen");
+            muted_wrap(
+                ui,
+                "Small or low-resolution photos are upscaled once with an AI model (Real-ESRGAN) so the wallpaper stays crisp on large and 4K screens. Takes a little longer to generate.",
             );
             ui.add_space(6.0);
             egui::ComboBox::from_label("Image quality")
@@ -893,7 +939,7 @@ pub fn monitors(app: &mut App, ui: &mut egui::Ui) {
                 let set_id = app.cfg.set_for_monitor(Some(&m.id));
                 let set = set_id.and_then(|id| app.set_by_id(&id).cloned());
                 let pos = cycle::position(&app.cfg, schedule::now_minutes());
-                match set.and_then(|s| s.thumb_path(s.frame_for_pos(pos))).and_then(|p| app.tex.get(&p, 640)) {
+                match set.and_then(|s| s.thumb_path(s.frame_for_pos(pos))).and_then(|p| app.tex.get(&p, 480)) {
                     Some(t) => paint_cover(ui, r, &t, 6),
                     None => paint_placeholder(ui, r, 6, ""),
                 }
@@ -983,7 +1029,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         theme::section_title(ui, "Background engine", "");
-        let running = platform::background_running();
+        let running = app.engine_running();
         ui.label(if running { "Status: running" } else { "Status: not running" });
         ui.horizontal(|ui| {
             if ui.add_enabled(!running, egui::Button::new("Start")).clicked() {
@@ -1005,6 +1051,17 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
+        theme::section_title(ui, "Wallpaper behaviour", "");
+        ui.checkbox(&mut app.cfg.rotate_daily, "Show a different wallpaper from my library each day");
+        muted_wrap(ui, "Every wallpaper in the Wallpapers page takes its turn, one per day, each with its own day-to-night cycle.");
+        ui.add_space(4.0);
+        ui.checkbox(&mut app.cfg.pause_on_battery_saver, "Don't change the wallpaper while battery saver is on");
+    });
+    ui.add_space(8.0);
+    updates_card(app, ui);
+    ui.add_space(8.0);
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
         theme::section_title(ui, "Storage", "Generated wallpapers are cached here and reused; nothing is re-rendered when the wallpaper changes.");
         ui.label(RichText::new(crate::paths::data_dir().display().to_string()).monospace());
         ui.horizontal(|ui| {
@@ -1021,7 +1078,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width());
         theme::section_title(ui, "About", "");
         ui.label(format!("LumaCycle {} - dynamic day-to-night wallpapers for Windows 10 and 11.", env!("CARGO_PKG_VERSION")));
-        ui.label(RichText::new("Written in Rust. MIT licensed.").color(MUTED));
+        ui.label(RichText::new("Written in Rust. MIT licensed. AI upscaling by Real-ESRGAN (BSD-3-Clause).").color(MUTED));
     });
 }
 
@@ -1106,5 +1163,76 @@ fn labeled_slider(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) -> e
 fn muted_wrap(ui: &mut egui::Ui, text: &str) {
     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.add(egui::Label::new(RichText::new(text).size(12.0).color(MUTED)).wrap());
+    });
+}
+
+fn updates_card(app: &mut App, ui: &mut egui::Ui) {
+    use crate::gui::UpdateState;
+    let ctx = ui.ctx().clone();
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        theme::section_title(ui, "Updates", &format!("You have LumaCycle {}.", env!("CARGO_PKG_VERSION")));
+        ui.checkbox(&mut app.cfg.check_updates, "Check for updates automatically (once a day)");
+        ui.add_space(4.0);
+        let mut install = None;
+        match &app.update.state {
+            UpdateState::Idle => {}
+            UpdateState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Checking for updates...");
+                });
+            }
+            UpdateState::UpToDate => {
+                ui.colored_label(theme::OK, "You're up to date.");
+            }
+            UpdateState::Failed(e) => {
+                ui.colored_label(theme::WARN, e);
+            }
+            UpdateState::Available(rel) => {
+                ui.label(RichText::new(format!("LumaCycle {} is available.", rel.version)).strong());
+                if !rel.notes.trim().is_empty() {
+                    egui::ScrollArea::vertical().max_height(140.0).id_salt("notes").show(ui, |ui| {
+                        muted_wrap(ui, rel.notes.trim());
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(theme::primary("Download and install")).clicked() {
+                        install = Some(rel.clone());
+                    }
+                    if ui.button("Release page").clicked() {
+                        platform::open_url(&rel.page);
+                    }
+                });
+                muted_wrap(
+                    ui,
+                    if crate::updater::installed_copy() {
+                        "The installer runs quietly and LumaCycle restarts by itself. Your wallpapers and settings are kept."
+                    } else {
+                        "This portable copy replaces its own program file and restarts. Your wallpapers and settings are kept."
+                    },
+                );
+            }
+            UpdateState::Installing(rel) => {
+                let p = app.update.progress.load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(format!("Downloading LumaCycle {}...", rel.version));
+                ui.add(egui::ProgressBar::new(p as f32 / 100.0).show_percentage().fill(ACCENT));
+                if ui.button("Cancel").clicked() {
+                    app.update.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        if let Some(rel) = install {
+            app.install_update(&ctx, rel);
+        }
+        let busy = matches!(app.update.state, UpdateState::Checking | UpdateState::Installing(_));
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!busy, egui::Button::new("Check now")).clicked() {
+                app.check_for_updates(&ctx);
+            }
+            if ui.button("All releases").clicked() {
+                platform::open_url(crate::updater::RELEASES_PAGE);
+            }
+        });
     });
 }

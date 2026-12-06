@@ -40,8 +40,17 @@ lumacycle --background        Run only the tray / background engine
 lumacycle --generate <image> [--out <dir>] [--frames <per-stage>]
                               Generate a lighting sequence without the UI
 lumacycle --import <image>    Add an image to the library and generate its frames
+lumacycle --upscale <in> <out> AI-upscale an image 4x
 lumacycle --quit              Stop the background engine
 ```
+
+## AI upscaling
+
+Photos smaller than your screen are enlarged once with **Real-ESRGAN** (the compact `realesr-general-x4v3` model) before the frames are made, so a 1080p photo stays crisp on a 4K monitor. The model is built into the exe (2.4 MB, half precision) and runs on the CPU in plain Rust, with no extra runtime or GPU drivers, using AVX2 where available. Turn it off under *Lighting engine → AI-enhance*. From the command line: `lumacycle --upscale in.jpg out.png`.
+
+## Updates
+
+LumaCycle checks this repository's releases once a day (*Settings → Updates*, can be switched off). **Download and install** fetches the new installer, or the new exe for portable copies, verifies its SHA-256 against the release's `SHA256SUMS.txt`, installs it quietly and restarts. Your wallpapers and settings are kept.
 
 ## How the lighting engine works
 

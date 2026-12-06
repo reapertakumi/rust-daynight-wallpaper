@@ -10,6 +10,8 @@ mod paths;
 mod platform;
 mod schedule;
 mod sun;
+mod updater;
+mod upscale;
 
 use config::Config;
 
@@ -22,13 +24,29 @@ USAGE:
   lumacycle --generate <image> [--out <dir>] [--frames <per-stage>]
                                   Generate a lighting sequence without the UI
   lumacycle --import <image>      Add an image to the library and generate its sequence
+  lumacycle --upscale <in> <out>  AI-upscale an image 4x
   lumacycle --quit                Stop the background engine
 ";
 
+/// First run of a new version: refresh the shell's icon cache so shortcuts
+/// show the new icon, and remember the version.
+fn after_update() {
+    updater::cleanup_old();
+    let mut cfg = Config::load();
+    if cfg.last_version != env!("CARGO_PKG_VERSION") {
+        platform::refresh_icon_cache();
+        cfg.last_version = env!("CARGO_PKG_VERSION").to_string();
+        let _ = cfg.save();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("--generate" | "--import" | "--help" | "-h")) {
+    if matches!(args.first().map(String::as_str), Some("--generate" | "--import" | "--upscale" | "--help" | "-h")) {
         platform::attach_console();
+    }
+    if matches!(args.first().map(String::as_str), None | Some("--background") | Some("--gui")) {
+        after_update();
     }
     match args.first().map(String::as_str) {
         Some("--background") => platform::run_background(),
@@ -52,6 +70,47 @@ fn main() {
                 }
             }
         }
+        Some("--upscale") if args.len() >= 3 => {
+            let r = library::load_rgb(std::path::Path::new(&args[1])).and_then(|img| {
+                let t = std::time::Instant::now();
+                let out = upscale::upscale4(&img, &std::sync::atomic::AtomicBool::new(false), |d, n| {
+                    eprint!("\rupscaling {d}/{n}");
+                })?;
+                eprintln!("\r{}x{} -> {}x{} in {:.1}s", img.width(), img.height(), out.width(), out.height(), t.elapsed().as_secs_f32());
+                out.save(&args[2]).map_err(|e| e.to_string())
+            });
+            if let Err(e) = r {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        Some("--update-selftest") => match updater::selftest() {
+            Ok(m) => println!("{m}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
+        // Undocumented: export a set's day as a GIF (diagnostics/testing).
+        Some("--export-gif") if args.len() >= 3 => {
+            let set = library::list_sets().into_iter().find(|s| s.id == args[1] || s.name == args[1]);
+            let r = set.ok_or("no such wallpaper".to_string()).and_then(|s| {
+                library::export_timelapse(&s, std::path::Path::new(&args[2]), 640, &library::Progress::default())
+            });
+            if let Err(e) = r {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        // Undocumented: check for updates from the command line.
+        Some("--check-update") => match updater::check() {
+            Ok(Some(r)) => println!("update available: {} ({})", r.version, r.page),
+            Ok(None) => println!("up to date ({})", env!("CARGO_PKG_VERSION")),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        },
         // Undocumented: write the scene analysis for an image (diagnostics).
         Some("--scene-debug") if args.len() >= 3 => {
             let r = library::load_rgb(std::path::Path::new(&args[1])).and_then(|img| {

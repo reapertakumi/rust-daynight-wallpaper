@@ -64,7 +64,7 @@ pub fn plan(
             }
         }
         _ => {
-            let id = cfg.active_set.clone();
+            let id = cfg.current_set();
             push(None, id.and_then(|i| get(&i)));
         }
     }
@@ -150,6 +150,10 @@ impl Engine {
             self.last_applied.clear();
         }
         if !self.cfg.enabled || self.cfg.paused {
+            return;
+        }
+        // Battery saver: keep the current wallpaper until it's switched off.
+        if self.cfg.pause_on_battery_saver && platform::battery_saver_on() {
             return;
         }
         let monitors = if self.cfg.monitor_mode == MonitorMode::Individual {

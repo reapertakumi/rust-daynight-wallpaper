@@ -58,11 +58,13 @@ pub struct GenerationSettings {
     pub frames_per_stage: u32,
     pub quality: Quality,
     pub intensity: Intensity,
+    /// AI-upscale photos smaller than the screen before generating frames.
+    pub enhance: bool,
 }
 
 impl Default for GenerationSettings {
     fn default() -> Self {
-        GenerationSettings { frames_per_stage: 4, quality: Quality::High, intensity: Intensity::default() }
+        GenerationSettings { frames_per_stage: 4, quality: Quality::High, intensity: Intensity::default(), enhance: true }
     }
 }
 
@@ -91,6 +93,9 @@ pub struct WallpaperSet {
     pub created: String,
     pub settings: GenerationSettings,
     pub frames: Vec<Frame>,
+    /// Size the frames were generated at when the AI upscaler enlarged the photo.
+    #[serde(default)]
+    pub enhanced: Option<(u32, u32)>,
 }
 
 impl WallpaperSet {
@@ -136,6 +141,21 @@ pub fn load_set(id: &str) -> Option<WallpaperSet> {
 }
 
 /// All sets, newest first.
+/// Ids of all sets (directory names, which sort in import order). Cheap: no
+/// set files are read.
+pub fn set_ids() -> Vec<String> {
+    let mut ids: Vec<String> = fs::read_dir(paths::sets_dir())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().join("set.json").is_file())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
 pub fn list_sets() -> Vec<WallpaperSet> {
     let mut v: Vec<WallpaperSet> = fs::read_dir(paths::sets_dir())
         .map(|rd| {
@@ -218,6 +238,7 @@ pub fn import(source: &Path, settings: GenerationSettings, progress: &Progress) 
         created: now.to_rfc3339(),
         settings,
         frames: vec![],
+        enhanced: None,
     };
     if let Err(e) = generate(&mut set, &img, None, progress) {
         let _ = fs::remove_dir_all(&dir);
@@ -279,11 +300,41 @@ fn generate(set: &mut WallpaperSet, img: &RgbImage, only: Option<&[usize]>, prog
         Some(list) => list.to_vec(),
         None => (0..set.frames.len()).collect(),
     };
-    progress.total.store(todo.len() as u32, Ordering::Relaxed);
-    progress.done.store(0, Ordering::Relaxed);
 
-    // Thumbnail size: 640 px wide, keep aspect.
-    let tw = 640u32.min(img.width());
+    // AI enhancement: photos smaller than the largest screen are upscaled
+    // once; the result is cached next to the original and reused.
+    let target = if s.enhance { crate::platform::largest_display() } else { None };
+    let needs_tiles = target
+        .filter(|t| t.0 as f64 / img.width() as f64 > 1.02 || t.1 as f64 / img.height() as f64 > 1.02)
+        .map(|_| crate::upscale::tile_count(img.width(), img.height()))
+        .unwrap_or(0);
+    let cache = dir.join("enhanced.jpg");
+    let cached = if needs_tiles > 0 { load_rgb(&cache).ok().filter(|c| Some(cover_size(img, target.unwrap())) == Some(c.dimensions())) } else { None };
+    let tiles = if needs_tiles > 0 && cached.is_none() { needs_tiles } else { 0 };
+    progress.total.store(todo.len() as u32 + tiles, Ordering::Relaxed);
+    progress.done.store(0, Ordering::Relaxed);
+    let enhanced: Option<RgbImage> = match (needs_tiles > 0, cached) {
+        (false, _) => None,
+        (true, Some(c)) => Some(c),
+        (true, None) => {
+            let up = crate::upscale::enhance_to(img, target.unwrap(), &progress.cancel, |_, _| {
+                progress.done.fetch_add(1, Ordering::Relaxed);
+            })?;
+            if let Some(u) = &up {
+                save_image(u, &cache, Quality::High)?;
+            }
+            up
+        }
+    };
+    if enhanced.is_none() {
+        let _ = fs::remove_file(&cache);
+    }
+    set.enhanced = enhanced.as_ref().map(|e| e.dimensions());
+    let img: &RgbImage = enhanced.as_ref().unwrap_or(img);
+
+    // Preview size: 1280 px wide (sharp on the dashboard without ever
+    // decoding the full-size frame), keep aspect.
+    let tw = 1280u32.min(img.width());
     let th = ((img.height() as f64 * tw as f64 / img.width().max(1) as f64).round() as u32).max(1);
 
     // Render rows in parallel inside each frame, and encode a few frames at
@@ -309,6 +360,17 @@ fn generate(set: &mut WallpaperSet, img: &RgbImage, only: Option<&[usize]>, prog
     set.save()
 }
 
+/// Size that covers `target` with `img`'s aspect ratio, at most 4x larger.
+fn cover_size(img: &RgbImage, target: (u32, u32)) -> (u32, u32) {
+    let (w, h) = img.dimensions();
+    let s = (target.0 as f64 / w as f64).max(target.1 as f64 / h as f64).min(crate::upscale::SCALE as f64);
+    if s == crate::upscale::SCALE as f64 {
+        (w * crate::upscale::SCALE, h * crate::upscale::SCALE)
+    } else {
+        ((w as f64 * s).round() as u32, (h as f64 * s).round() as u32)
+    }
+}
+
 fn save_image(img: &RgbImage, path: &Path, q: Quality) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     {
@@ -329,11 +391,6 @@ fn save_image(img: &RgbImage, path: &Path, q: Quality) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Render a quick preview of one cycle position on a downscaled copy.
-pub fn preview(src_small: &RgbImage, pos: f32, k: &Intensity) -> RgbImage {
-    engine::render(src_small, &engine::grade_at(pos, k))
-}
-
 /// Downscale an image so its width is at most `max_w`.
 pub fn downscale(img: &RgbImage, max_w: u32) -> RgbImage {
     if img.width() <= max_w {
@@ -341,4 +398,48 @@ pub fn downscale(img: &RgbImage, max_w: u32) -> RgbImage {
     }
     let h = ((img.height() as f64 * max_w as f64 / img.width() as f64).round() as u32).max(1);
     image::imageops::resize(img, max_w, h, FilterType::Triangle)
+}
+
+/// Export the day as an animated GIF (from the frame previews), `width` px
+/// wide. Progress counts frames.
+pub fn export_timelapse(set: &WallpaperSet, dest: &Path, width: u32, progress: &Progress) -> Result<(), String> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{Delay, Frame as GifFrame};
+    let n = set.frames.len();
+    if n == 0 {
+        return Err("This wallpaper has no frames yet.".into());
+    }
+    progress.total.store(n as u32, Ordering::Relaxed);
+    progress.done.store(0, Ordering::Relaxed);
+    // Decode and resize in parallel, encode in order.
+    let frames: Vec<Result<image::RgbaImage, String>> = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let p = set.thumb_path(i).filter(|p| p.is_file()).or_else(|| set.frame_path(i)).ok_or("missing frame")?;
+            let img = load_rgb(&p)?;
+            let h = ((img.height() as f64 * width as f64 / img.width().max(1) as f64).round() as u32).max(1);
+            let small = image::imageops::resize(&img, width.min(img.width()), h, FilterType::Triangle);
+            Ok(image::DynamicImage::ImageRgb8(small).to_rgba8())
+        })
+        .collect();
+    let tmp = dest.with_extension("gif.tmp");
+    {
+        let f = fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        let mut enc = GifEncoder::new_with_speed(BufWriter::new(f), 10);
+        enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+        // About 6 seconds for the whole day, whatever the frame count.
+        let ms = (6000 / n as u32).clamp(60, 400);
+        for fr in frames {
+            if progress.cancel.load(Ordering::Relaxed) {
+                drop(enc);
+                let _ = fs::remove_file(&tmp);
+                return Err("Cancelled".into());
+            }
+            let fr = fr?;
+            enc.encode_frame(GifFrame::from_parts(fr, 0, 0, Delay::from_numer_denom_ms(ms, 1)))
+                .map_err(|e| e.to_string())?;
+            progress.done.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    fs::rename(&tmp, dest).map_err(|e| e.to_string())
 }
