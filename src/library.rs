@@ -290,6 +290,7 @@ fn generate(set: &mut WallpaperSet, img: &RgbImage, only: Option<&[usize]>, prog
     // once (JPEG/PNG encoding is single threaded). Small batches keep peak
     // memory bounded even for 5K/8K sources.
     let frames = &set.frames;
+    let scene = engine::Scene::analyse(img);
     for batch in todo.chunks(3) {
         if progress.cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
@@ -297,7 +298,7 @@ fn generate(set: &mut WallpaperSet, img: &RgbImage, only: Option<&[usize]>, prog
         batch.par_iter().try_for_each(|&i| -> Result<(), String> {
             let frame = &frames[i];
             let grade = engine::grade_at(frame.pos, &s.intensity);
-            let out = engine::render(img, &grade);
+            let out = engine::render_scene(img, &scene, &grade);
             save_image(&out, &dir.join(&frame.file), s.quality)?;
             let thumb = image::imageops::resize(&out, tw, th, FilterType::Triangle);
             save_image(&thumb, &dir.join(&frame.thumb), Quality::Standard)?;

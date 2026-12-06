@@ -155,7 +155,7 @@ pub fn paint_placeholder(ui: &egui::Ui, rect: Rect, radius: u8, text: &str) {
 /// preview time; double-click to return to "now".
 pub fn timeline(ui: &mut egui::Ui, times: &DayTimes, now: f32, preview: &mut Option<f32>, height: f32) -> egui::Response {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height + 46.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height + 62.0), Sense::click_and_drag());
     let bar = Rect::from_min_size(rect.min + egui::vec2(0.0, 18.0), Vec2::new(width, height));
     let painter = ui.painter_at(rect.expand(2.0));
     let x_of = |m: f32| bar.left() + bar.width() * (m / 1440.0);
@@ -199,9 +199,11 @@ pub fn timeline(ui: &mut egui::Ui, times: &DayTimes, now: f32, preview: &mut Opt
     ] {
         let x = x_of(m as f32);
         painter.circle_filled(egui::pos2(x, bar.top() - 9.0), 4.0, col);
+        // Flip the label to the left of the dot near the right edge.
+        let flip = x > bar.right() - 90.0;
         painter.text(
-            egui::pos2(x + 8.0, bar.top() - 9.0),
-            egui::Align2::LEFT_CENTER,
+            egui::pos2(if flip { x - 8.0 } else { x + 8.0 }, bar.top() - 9.0),
+            if flip { egui::Align2::RIGHT_CENTER } else { egui::Align2::LEFT_CENTER },
             format!("{label} {}", schedule::fmt_minutes(m)),
             egui::FontId::proportional(11.0),
             theme::MUTED,
@@ -211,13 +213,12 @@ pub fn timeline(ui: &mut egui::Ui, times: &DayTimes, now: f32, preview: &mut Opt
     // Now marker.
     let xn = x_of(now);
     painter.line_segment([egui::pos2(xn, bar.top() - 2.0), egui::pos2(xn, bar.bottom() + 2.0)], Stroke::new(2.5, Color32::WHITE));
-    painter.text(
-        egui::pos2(xn, bar.bottom() + 24.0),
-        egui::Align2::CENTER_TOP,
-        "Now",
-        egui::FontId::proportional(11.5),
-        Color32::WHITE,
-    );
+    // "Now" pill below the hour labels (hidden while the preview knob is
+    // right next to it, whose own time pill takes the spot).
+    let near_preview = preview.map(|p| (x_of(p) - xn).abs() < 48.0).unwrap_or(false);
+    if !near_preview {
+        pill(&painter, egui::pos2(xn.clamp(rect.left() + 20.0, rect.right() - 20.0), bar.bottom() + 27.0), "Now", Color32::WHITE, Color32::from_rgb(44, 47, 58));
+    }
 
     // Preview marker.
     if let Some(p) = *preview {
@@ -226,11 +227,11 @@ pub fn timeline(ui: &mut egui::Ui, times: &DayTimes, now: f32, preview: &mut Opt
         let knob = Pos2::new(xp, bar.center().y);
         painter.circle_filled(knob, 7.0, theme::ACCENT);
         painter.circle_stroke(knob, 7.0, Stroke::new(2.0, Color32::from_rgb(30, 20, 10)));
-        painter.text(
-            egui::pos2(xp, bar.bottom() + 24.0),
-            egui::Align2::CENTER_TOP,
-            schedule::fmt_minutes(p as u32),
-            egui::FontId::proportional(11.5),
+        pill(
+            &painter,
+            egui::pos2(xp.clamp(rect.left() + 24.0, rect.right() - 24.0), bar.bottom() + 27.0),
+            &schedule::fmt_minutes(p as u32),
+            Color32::from_rgb(30, 20, 10),
             theme::ACCENT,
         );
     }
@@ -285,4 +286,13 @@ pub fn time_edit(ui: &mut egui::Ui, minutes: &mut u32, enabled: bool) -> bool {
         *minutes = h * 60 + m;
     }
     changed
+}
+
+/// Small rounded label centred horizontally at `top_center`.
+fn pill(painter: &egui::Painter, top_center: Pos2, text: &str, fg: Color32, bg: Color32) {
+    let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.0), fg);
+    let size = galley.size() + Vec2::new(12.0, 4.0);
+    let r = Rect::from_min_size(Pos2::new(top_center.x - size.x / 2.0, top_center.y), size);
+    painter.rect_filled(r, 7.0, bg);
+    painter.galley(r.min + Vec2::new(6.0, 2.0), galley, fg);
 }

@@ -26,7 +26,7 @@ Every push is built by GitHub Actions ([Build Windows EXE](../../actions/workflo
 1. **Wallpapers → Import image…** (or drag a JPG, PNG or WebP onto the window). LumaCycle generates every lighting frame once, at the source's full resolution, and caches them.
 2. **Dashboard** shows what's on your desktop now. Drag across the 24-hour timeline or press **Play the day** to preview the cycle; click a stage and **Show this on my desktop** to pin one.
 3. **Day & night timeline** — set sunrise, sunset, golden hour, night start/end yourself, or choose **Calculate from my location** (enter coordinates or **Detect my location** via Windows location services). Pick the update interval: 1, 5, 10, 15, 30 or 60 minutes.
-4. **Lighting engine** — choose frames per stage (1–8, i.e. 8–64 images per day), image quality (JPEG 90 / JPEG 96 / lossless PNG) and intensity (night darkness, colour grading, atmosphere), with a live preview. Regenerate a set at any time.
+4. **Lighting engine** — choose frames per stage (1–12, i.e. 8–96 images per day), image quality (JPEG 90 / JPEG 96 / lossless PNG) and intensity (night darkness, colour grading, atmosphere), with a live preview. Regenerate a set at any time.
 5. **Monitors** — same cycle on every display, or a different wallpaper set per monitor.
 6. **Settings** — start with Windows, keep running in the tray, start/stop the engine, open the data folder.
 
@@ -39,21 +39,24 @@ lumacycle                     Open the window (starts the background engine)
 lumacycle --background        Run only the tray / background engine
 lumacycle --generate <image> [--out <dir>] [--frames <per-stage>]
                               Generate a lighting sequence without the UI
+lumacycle --import <image>    Add an image to the library and generate its frames
 lumacycle --quit              Stop the background engine
 ```
 
 ## How the lighting engine works
 
-The engine (`src/engine.rs`) never pastes a dark overlay on the image. Each stage is a `Grade` — a set of physically motivated parameters — and every pixel is processed in linear light:
+Apple's dynamic wallpapers are separate photos taken through the day: the sky changes colour, lights come on in windows, stars appear. LumaCycle recreates that from **one** image by first working out what is in it (`src/engine.rs`, `Scene::analyse`), then re-lighting each part differently:
 
-1. **White balance** from a black-body colour temperature (5600 K morning → 3500 K sunset → 11 500 K night), plus green/magenta tint.
-2. **Exposure** in EV stops, with a **sky bias** (the top of the frame holds light longer than the ground at dusk) and an **ambient-darkness vignette**.
-3. **Tone curve** on perceptual luminance — shadow lift, highlight recovery and contrast — applied as a ratio, so hues are preserved.
-4. **Saturation**, then a **scotopic "night vision"** shift that desaturates towards blue, as human eyes do in the dark.
-5. **Split toning** — separate colours for shadows and highlights (purple shadows and orange highlights at sunset, deep blue at night).
-6. **Atmospheric glow** near the horizon, a hue-preserving highlight clip, **output gamma**, and ordered **dithering** so dark gradients don't band.
+- **Sky detection.** Blue sky and clouds hanging from the top of the frame are found column by column. A white patch counts as sky only if blue sky continues beneath it (a cloud), so snow, white roofs and walls stay part of the scene. Holes are filled and the edge is refined at full resolution, so branches and rooftops keep crisp outlines.
+- **Sky repainting.** The sky gets the stage's own gradient (pale morning blue, amber golden hour, orange-pink-purple sunset bands, the blue hour, near-black night), keeping the photo's cloud shapes. Clouds catch the light of the moment: pink at sunset, moonlit grey at night.
+- **Sun direction.** The brightest part of the sky tells LumaCycle which side the sun is on. At golden hour and sunset that side gets warm light and a glow on the horizon, while the other side falls into cool shade.
+- **Lights that turn on.** Lamps, lit windows and signs are detected and keep their own brightness as the scene darkens, with a soft warm spill around them, the way houses light up at dusk.
+- **Stars.** A fixed star field fades into clear night sky only (never over clouds or scenery), and stays identical from frame to frame.
+- **Grading in linear light.** Black-body white balance, exposure with sky bias and an ambient-darkness vignette, a hue-preserving tone curve, scotopic "night vision" (the blue, desaturated look of moonlight), split toning, gamma and dithering so dark gradients don't band.
 
-Intermediate frames interpolate between neighbouring grades (temperature in mired space, with smoothstep easing), so the sequence always looks like the same photograph evolving rather than eight different pictures. To try a new technique, including an AI relighting model, add a new `Grade` field or swap the body of `engine::render` — nothing else needs to change.
+Frames between stages interpolate every parameter (temperature in mired space, with easing), so the sequence reads as one photograph moving through the day. The scene is analysed once per image; each frame is then a single pass over the pixels. To experiment, `lumacycle --scene-debug photo.jpg mask.png` writes what the engine detected (sky in red, lights in yellow).
+
+**Limits:** a window or lamp that is dark in the daytime photo can't be detected as a light, so it stays dark. Skies at the very edge of the detector (for example a cloud resting directly on a building) may keep a strip of the original sky.
 
 ## Architecture
 

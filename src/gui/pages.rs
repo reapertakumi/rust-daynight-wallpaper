@@ -391,17 +391,22 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    // Card grid.
-    let card_w = 270.0;
-    let cols = ((ui.available_width() + 12.0) / (card_w + 12.0)).floor().max(1.0) as usize;
+    // Card grid: as many columns as fit, cards share the width evenly.
+    let gap = 12.0;
+    let avail = ui.available_width();
+    let cols = ((avail + gap) / (250.0 + gap)).floor().clamp(1.0, 4.0) as usize;
+    let card_w = ((avail - gap * (cols as f32 - 1.0)) / cols as f32).floor();
     let sets = app.sets.clone();
     for row in sets.chunks(cols) {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
             for set in row {
-                set_card(app, ui, set, card_w);
+                ui.allocate_ui_with_layout(Vec2::new(card_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    set_card(app, ui, set, card_w);
+                });
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(gap);
     }
 
     if let Some(sel) = app.library_selected.clone().and_then(|id| app.set_by_id(&id).cloned()) {
@@ -435,62 +440,86 @@ pub fn library(app: &mut App, ui: &mut egui::Ui) {
 fn set_card(app: &mut App, ui: &mut egui::Ui, set: &WallpaperSet, w: f32) {
     let active = app.cfg.active_set.as_deref() == Some(set.id.as_str());
     let selected = app.library_selected.as_deref() == Some(set.id.as_str());
+    let inner = w - 22.0; // margins + stroke
     egui::Frame::NONE
         .fill(theme::CARD)
         .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, if selected { ACCENT } else { theme::BORDER }))
         .corner_radius(14)
         .inner_margin(10)
         .show(ui, |ui| {
-            ui.set_width(w - 20.0);
-            let th = (w - 20.0) * 9.0 / 16.0;
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w - 20.0, th), egui::Sense::click());
-            // Split preview: day on the left, night on the right.
-            let day = set.thumb_path(set.frame_for_pos(1.0)).and_then(|p| app.tex.get(&p, 640));
-            let night = set.thumb_path(set.frame_for_pos(7.0)).and_then(|p| app.tex.get(&p, 640));
-            match (day, night) {
-                (Some(d), Some(n)) => {
-                    let left = egui::Rect::from_min_max(r.min, egui::pos2(r.center().x, r.bottom()));
-                    let right = egui::Rect::from_min_max(egui::pos2(r.center().x, r.top()), r.max);
-                    egui::Image::from_texture(&d)
-                        .uv(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 1.0)))
-                        .corner_radius(egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 })
-                        .paint_at(ui, left);
-                    egui::Image::from_texture(&n)
-                        .uv(egui::Rect::from_min_max(egui::pos2(0.5, 0.0), egui::pos2(1.0, 1.0)))
-                        .corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 10, se: 10 })
-                        .paint_at(ui, right);
+            ui.set_width(inner);
+            ui.vertical(|ui| {
+                let th = (inner * 9.0 / 16.0).round();
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(inner, th), egui::Sense::click());
+                // Split preview: day on the left, night on the right.
+                let day = set.thumb_path(set.frame_for_pos(1.0)).and_then(|p| app.tex.get(&p, 640));
+                let night = set.thumb_path(set.frame_for_pos(7.0)).and_then(|p| app.tex.get(&p, 640));
+                match (day, night) {
+                    (Some(d), Some(n)) => {
+                        let left = egui::Rect::from_min_max(r.min, egui::pos2(r.center().x, r.bottom()));
+                        let right = egui::Rect::from_min_max(egui::pos2(r.center().x, r.top()), r.max);
+                        egui::Image::from_texture(&d)
+                            .uv(egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(0.5, 1.0)))
+                            .corner_radius(egui::CornerRadius { nw: 10, sw: 10, ne: 0, se: 0 })
+                            .paint_at(ui, left);
+                        egui::Image::from_texture(&n)
+                            .uv(egui::Rect::from_min_max(egui::pos2(0.5, 0.0), egui::pos2(1.0, 1.0)))
+                            .corner_radius(egui::CornerRadius { nw: 0, sw: 0, ne: 10, se: 10 })
+                            .paint_at(ui, right);
+                    }
+                    _ => paint_placeholder(ui, r, 10, "Loading..."),
                 }
-                _ => paint_placeholder(ui, r, 10, "Loading..."),
-            }
-            if resp.clicked() {
-                app.library_selected = Some(set.id.clone());
-            }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&set.name).strong());
-                if active {
-                    ui.label(RichText::new("ACTIVE").size(11.0).color(theme::OK));
-                }
-            });
-            ui.label(
-                RichText::new(format!("{} x {}  -  {} frames", set.width, set.height, set.frames.len()))
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!active, egui::Button::new(if active { "In use" } else { "Use" })).clicked() {
-                    app.cfg.active_set = Some(set.id.clone());
-                    app.cfg.manual_pos = None;
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     app.library_selected = Some(set.id.clone());
                 }
-                if ui.add_enabled(app.job.is_none(), egui::Button::new("Regenerate")).on_hover_text("Re-create every frame with the current Lighting engine settings").clicked() {
-                    app.start_regenerate(&set.id);
-                }
-                if ui.button("Folder").on_hover_text("Open the generated files").clicked() {
-                    platform::open_folder(&set.dir());
-                }
-                if ui.button("Delete").clicked() {
-                    app.confirm_delete = Some(set.id.clone());
-                }
+                ui.add_space(6.0);
+                // Name (shortened with ... when long; full name on hover) + badge.
+                ui.horizontal(|ui| {
+                    let badge_w = if active { 58.0 } else { 0.0 };
+                    ui.allocate_ui_with_layout(
+                        Vec2::new((inner - badge_w).max(40.0), 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(egui::Label::new(RichText::new(&set.name).strong()).truncate())
+                                .on_hover_text(&set.name);
+                        },
+                    );
+                    if active {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            theme::badge(ui, "ACTIVE", theme::OK);
+                        });
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} x {}  ·  {} frames", set.width, set.height, set.frames.len()))
+                            .size(12.0)
+                            .color(MUTED),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    if ui.add_enabled(!active, egui::Button::new(if active { "In use" } else { "Use" })).clicked() {
+                        app.cfg.active_set = Some(set.id.clone());
+                        app.cfg.manual_pos = None;
+                        app.library_selected = Some(set.id.clone());
+                    }
+                    if ui
+                        .add_enabled(app.job.is_none(), egui::Button::new("Regenerate"))
+                        .on_hover_text("Re-create every frame with the current Lighting engine settings")
+                        .clicked()
+                    {
+                        app.start_regenerate(&set.id);
+                    }
+                    if ui.button("Folder").on_hover_text("Open the generated files").clicked() {
+                        platform::open_folder(&set.dir());
+                    }
+                    if ui.button("Delete").clicked() {
+                        app.confirm_delete = Some(set.id.clone());
+                    }
+                });
             });
         });
 }
@@ -561,7 +590,7 @@ pub fn lighting(app: &mut App, ui: &mut egui::Ui) {
     theme::page_header(
         ui,
         "Lighting engine",
-        "Exposure, gamma, colour temperature, split toning, sky light and ambient darkness - tuned per stage.",
+        "Re-lights one photo through the day: sky colour, sun direction, glowing lights, stars and night vision.",
     );
     update_tune(app, ui.ctx());
 
@@ -570,18 +599,14 @@ pub fn lighting(app: &mut App, ui: &mut egui::Ui) {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             theme::section_title(ui, "Sequence", "How many images make up one day.");
-            ui.add(
-                egui::Slider::new(&mut app.draft.frames_per_stage, 1..=8)
-                    .text("frames per stage"),
-            );
-            ui.label(
-                RichText::new(format!(
+            labeled_slider(ui, "Frames per stage", egui::Slider::new(&mut app.draft.frames_per_stage, 1..=12));
+            muted_wrap(
+                ui,
+                &format!(
                     "{} images per day - a new frame roughly every {} minutes on average.",
                     app.draft.total_frames(),
                     1440 / app.draft.total_frames()
-                ))
-                .size(12.5)
-                .color(MUTED),
+                ),
             );
             ui.add_space(6.0);
             egui::ComboBox::from_label("Image quality")
@@ -597,13 +622,12 @@ pub fn lighting(app: &mut App, ui: &mut egui::Ui) {
             ui.set_width(ui.available_width());
             theme::section_title(ui, "Intensity", "Fine-tune the look, then regenerate.");
             let k = &mut app.draft.intensity;
-            ui.add(egui::Slider::new(&mut k.darkness, 0.3..=1.6).text("Night darkness"));
-            ui.add(egui::Slider::new(&mut k.color, 0.0..=2.0).text("Colour grading"));
-            ui.add(egui::Slider::new(&mut k.atmosphere, 0.0..=2.0).text("Atmosphere"));
-            ui.label(
-                RichText::new("Darkness scales exposure and night vision. Colour scales temperature and tints. Atmosphere scales sky light, horizon glow and vignette.")
-                    .size(12.0)
-                    .color(MUTED),
+            labeled_slider(ui, "Night darkness", egui::Slider::new(&mut k.darkness, 0.3..=1.6).fixed_decimals(2));
+            labeled_slider(ui, "Colour grading", egui::Slider::new(&mut k.color, 0.0..=2.0).fixed_decimals(2));
+            labeled_slider(ui, "Atmosphere", egui::Slider::new(&mut k.atmosphere, 0.0..=2.0).fixed_decimals(2));
+            muted_wrap(
+                ui,
+                "Darkness: how dark evening and night get. Colour: sky colours, sun warmth and tints. Atmosphere: stars, sun glow, haze and vignette.",
             );
             if ui.button("Reset to defaults").clicked() {
                 app.draft = GenerationSettings::default();
@@ -650,7 +674,7 @@ pub fn lighting(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             });
-            ui.add(egui::Slider::new(&mut app.tune.pos, 0.0..=7.99).show_value(false).text("cycle position"));
+            labeled_slider(ui, "Time of day", egui::Slider::new(&mut app.tune.pos, 0.0..=7.99).show_value(false));
             let w = ui.available_width();
             let aspect = app
                 .tune
@@ -790,14 +814,21 @@ pub fn schedule(app: &mut App, ui: &mut egui::Ui) {
                 "Dusk and twilight follow, then night",
             ];
             let mut changed = false;
-            egui::Grid::new("times").num_columns(3).spacing([14.0, 6.0]).show(ui, |ui| {
+            // Two columns so the card never overflows; each stage's
+            // description is shown on hover.
+            egui::Grid::new("times").num_columns(2).spacing([14.0, 6.0]).show(ui, |ui| {
                 for i in 0..7 {
-                    ui.label(FIELD_NAMES[i]);
+                    ui.label(FIELD_NAMES[i]).on_hover_text(descriptions[i]);
                     changed |= time_edit(ui, &mut arr[i], !auto);
-                    ui.label(RichText::new(descriptions[i]).size(12.0).color(MUTED));
                     ui.end_row();
                 }
             });
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Hover a name to see what it changes.").size(12.0).color(MUTED),
+                )
+                .wrap(),
+            );
             if changed {
                 app.cfg.times = DayTimes::from_array(arr);
             }
@@ -1059,4 +1090,21 @@ pub fn overlays(app: &mut App, ctx: &egui::Context) {
         }
     }
     let _ = widgets::stage_chip;
+}
+
+/// A slider with its label on its own line, sized to the space available,
+/// so neither the label nor the value is ever clipped in narrow columns.
+fn labeled_slider(ui: &mut egui::Ui, label: &str, slider: egui::Slider<'_>) -> egui::Response {
+    ui.label(RichText::new(label).size(13.0));
+    let w = ui.available_width();
+    ui.spacing_mut().slider_width = (w - 96.0).max(60.0);
+    let r = ui.add(slider);
+    ui.add_space(4.0);
+    r
+}
+
+fn muted_wrap(ui: &mut egui::Ui, text: &str) {
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.add(egui::Label::new(RichText::new(text).size(12.0).color(MUTED)).wrap());
+    });
 }

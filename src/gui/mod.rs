@@ -61,6 +61,7 @@ pub struct TunePreview {
 }
 
 pub struct App {
+    logo: Option<egui::TextureHandle>,
     pub cfg: Config,
     saved_cfg: Config,
     cfg_mtime: Option<SystemTime>,
@@ -96,7 +97,12 @@ pub fn run() {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("LumaCycle")
         .with_app_id("lumacycle")
-        .with_inner_size([1200.0, 800.0])
+        .with_inner_size(
+            std::env::var("LUMACYCLE_SIZE")
+                .ok()
+                .and_then(|v| v.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])))
+                .unwrap_or([1200.0, 800.0]),
+        )
         .with_min_inner_size([980.0, 660.0]);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
@@ -117,14 +123,24 @@ impl App {
         if cfg.start_with_windows != autostart_on {
             let _ = platform::set_autostart(cfg.start_with_windows);
         }
+        let logo = image::load_from_memory(include_bytes!("../../assets/icon-256.png")).ok().map(|i| {
+            let i = i.resize(96, 96, image::imageops::FilterType::Lanczos3).to_rgba8();
+            let ci = egui::ColorImage::from_rgba_unmultiplied([i.width() as usize, i.height() as usize], i.as_raw());
+            ctx.load_texture("logo", ci, egui::TextureOptions::LINEAR)
+        });
         let mut app = App {
+            logo,
             draft: cfg.generation,
             saved_cfg: cfg.clone(),
             cfg,
             cfg_mtime: Config::modified(),
             dirty_since: None,
             last_poll: Instant::now(),
-            page: Page::Dashboard,
+            // LUMACYCLE_PAGE / LUMACYCLE_SIZE are for screenshot testing.
+            page: std::env::var("LUMACYCLE_PAGE")
+                .ok()
+                .and_then(|n| Page::ALL.into_iter().find(|p| p.label().eq_ignore_ascii_case(&n)))
+                .unwrap_or(Page::Dashboard),
             library_selected: None,
             sets,
             tex: widgets::Textures::new(ctx),
@@ -323,7 +339,12 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-            theme::logo(ui.painter(), r.center(), 15.0);
+            match &self.logo {
+                Some(t) => {
+                    egui::Image::from_texture(t).paint_at(ui, r);
+                }
+                None => theme::logo(ui.painter(), r.center(), 15.0),
+            }
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(egui::RichText::new("LumaCycle").size(18.0).strong());
@@ -398,15 +419,21 @@ impl eframe::App for App {
             .show(ui, |ui| self.nav(ui));
 
         egui::CentralPanel::no_frame()
-            .frame(egui::Frame::NONE.fill(theme::BG).inner_margin(egui::Margin::symmetric(28, 22)))
+            .frame(egui::Frame::NONE.fill(theme::BG).inner_margin(egui::Margin { left: 28, right: 8, top: 22, bottom: 22 }))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
-                    Page::Dashboard => pages::dashboard(self, ui),
-                    Page::Library => pages::library(self, ui),
-                    Page::Lighting => pages::lighting(self, ui),
-                    Page::Schedule => pages::schedule(self, ui),
-                    Page::Monitors => pages::monitors(self, ui),
-                    Page::Settings => pages::settings(self, ui),
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    // Keep content clear of the scroll bar.
+                    egui::Frame::NONE.inner_margin(egui::Margin { left: 0, right: 20, top: 0, bottom: 8 }).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.page {
+                            Page::Dashboard => pages::dashboard(self, ui),
+                            Page::Library => pages::library(self, ui),
+                            Page::Lighting => pages::lighting(self, ui),
+                            Page::Schedule => pages::schedule(self, ui),
+                            Page::Monitors => pages::monitors(self, ui),
+                            Page::Settings => pages::settings(self, ui),
+                        }
+                    });
                 });
             });
 

@@ -1,16 +1,25 @@
-First release of **LumaCycle**: macOS-style dynamic day-to-night wallpapers for Windows 10 and 11.
+**LumaCycle 1.1** makes the day-to-night cycle work like Apple's dynamic wallpapers: the scene itself changes, not just the colour of the whole picture.
 
-Import one photo, and LumaCycle re-lights it into a full day (morning, midday, afternoon, golden hour, sunset, dusk, twilight and night). It then changes your desktop through the day to match the clock.
+### New lighting engine
+- **Sky detection and repainting.** Real sunrise, golden hour, sunset, blue hour and night skies, keeping your photo's clouds, which catch the light of the moment.
+- **Lights turn on at dusk.** Lamps, lit windows and signs keep glowing as the scene darkens, with a soft warm spill around them.
+- **Stars** appear in clear night sky.
+- **Sun direction.** Warm light on the sun's side, cool shade on the other.
+- Snow, white roofs, water and buildings are no longer mistaken for sky.
+- Up to 12 frames per stage (96 per day) for smoother transitions.
+
+### App
+- New black-and-white sun/moon icon.
+- Fixed: library cards overlapping (long file names ran under the buttons) and running off the window.
+- Fixed: the "Now" label clipped on the day/night timeline.
+- Fixed: content running under the scroll bar, the Key times card overflowing, slider labels cut off on the Lighting engine page.
+- New `--import <image>` command-line option.
+
+Regenerate existing wallpapers (Wallpapers → Regenerate) to get the new look.
 
 ### Downloads
-- **LumaCycle-Setup-1.0.0.exe**: installer (per-user, no admin rights needed)
+- **LumaCycle-Setup-1.1.0.exe**: installer (per-user, no admin rights needed)
 - **lumacycle.exe**: standalone, just run it
-- **LumaCycle-1.0.0-portable-x64.zip**: exe + README
+- **LumaCycle-1.1.0-portable-x64.zip**: exe + README
 
 The exe isn't code-signed, so Windows SmartScreen may warn you the first time. Choose **More info → Run anyway**.
-
-### Highlights
-- Lighting engine: colour temperature, exposure, sky light, tone curve, night-vision blue shift, split toning and horizon glow, at full resolution
-- 8–64 frames per day, generated once and cached
-- Custom 24-hour timeline, or automatic sunrise/sunset from your location
-- Per-monitor wallpapers, system tray, start with Windows, restore your original wallpaper

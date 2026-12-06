@@ -83,16 +83,22 @@ pub fn primary(text: &str) -> egui::Button<'static> {
 }
 
 pub fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(egui::RichText::new(title).size(17.0).strong());
-    if !subtitle.is_empty() {
-        ui.label(egui::RichText::new(subtitle).color(MUTED).size(13.0));
-    }
+    // Left-aligned even inside justified column layouts (which would
+    // otherwise stretch the words of wrapped text apart).
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.label(egui::RichText::new(title).size(17.0).strong());
+        if !subtitle.is_empty() {
+            ui.add(egui::Label::new(egui::RichText::new(subtitle).color(MUTED).size(13.0)).wrap());
+        }
+    });
     ui.add_space(4.0);
 }
 
 pub fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(egui::RichText::new(title).size(26.0).strong());
-    ui.label(egui::RichText::new(subtitle).color(MUTED));
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.label(egui::RichText::new(title).size(26.0).strong());
+        ui.add(egui::Label::new(egui::RichText::new(subtitle).color(MUTED)).wrap());
+    });
     ui.add_space(10.0);
 }
 
@@ -123,4 +129,15 @@ pub fn logo(painter: &egui::Painter, center: egui::Pos2, r: f32) {
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// Small rounded label, e.g. "ACTIVE".
+pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
+    egui::Frame::NONE
+        .fill(color.gamma_multiply(0.18))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(10.5).strong().color(color));
+        });
 }
